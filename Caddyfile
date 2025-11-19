@@ -1,15 +1,21 @@
 # Caddyfile configuration for reverse proxy and TLS termination
 # Replace example.com with actual domain name
+# V2 Migration: Updated for existing EC2 structure
 
 example.com, www.example.com {
     root * /var/www/html
 
+    # Route /chat to chat.html
+    route /chat {
+        try_files {path} /chat.html
+    }
+
     # API endpoints (FastAPI backend)
     reverse_proxy /api/* 127.0.0.1:8000
-    reverse_proxy /transcription-callback 127.0.0.1:8000
     reverse_proxy /ws 127.0.0.1:8000
 
     # Static file server for frontend
+    # Serves: index.html, chat.html, main.css, /js/*, etc.
     file_server
 
     # Logging
@@ -18,4 +24,3 @@ example.com, www.example.com {
         format json
     }
 }
-

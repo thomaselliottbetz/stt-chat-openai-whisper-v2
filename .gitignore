@@ -1,0 +1,67 @@
+# Environment variables and secrets
+fastapi.env
+.env
+.env.local
+.env.*.local
+*.env
+!.env.template
+
+# Database files
+*.db
+*.db-shm
+*.db-wal
+db/
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+.venv
+pip-log.txt
+pip-delete-this-directory.txt
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+*.log
+logs/
+*.log.*
+
+# Backup files
+backup-v1/
+*.backup
+*.bak
+
+# Modal deployment artifacts (if any)
+.modal/
+modal_*.log
+modal_terminal_output
+get_started.py  # May contain test/debug code
+
+# Temporary files
+*.tmp
+*.temp
+tmp/
+temp/
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Deployment-specific files (templates are OK, but review for any hardcoded values)
+# stt-chat.service and deploy.sh are templates - safe to commit
+# But review them to ensure no hardcoded secrets or server-specific paths
+

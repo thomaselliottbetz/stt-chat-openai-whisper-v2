@@ -1,0 +1,18 @@
+[Unit]
+Description=STT Chat FastAPI Application V2
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/transcribe
+Environment="PATH=/opt/transcribe/venv/bin"
+ExecStart=/opt/transcribe/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/transcribe/logs/app.log
+StandardError=append:/opt/transcribe/logs/app.log
+
+[Install]
+WantedBy=multi-user.target
+

@@ -1,11 +1,40 @@
 /**
- * Main application JavaScript for chat interface.
- * Handles authentication, messaging, speech-to-text, and admin chat management.
+ * Chat Application Module
+ * 
+ * This module implements the core chat functionality including WebSocket communication,
+ * message sending and receiving, audio recording, speech-to-text transcription, and
+ * administrative interface features.
+ * 
+ * Features:
+ * - WebSocket connection management for real-time bidirectional messaging
+ * - Message history with infinite scroll pagination
+ * - Audio recording via MediaRecorder API (maximum 2 minutes)
+ * - Speech-to-text transcription via /api/stt endpoint
+ * - Admin chat selector for managing multiple conversations
+ * - Read status tracking and display
+ * - Message deduplication to prevent duplicate displays
+ * - Transcription highlighting in message display
+ * 
+ * Architecture:
+ * - WebSocket for real-time bidirectional communication
+ * - REST API for audio upload and transcription
+ * - Client-side audio recording with file size validation (4 MB maximum)
+ * - Server-side session management and authentication
+ * 
+ * Dependencies:
+ * - Requires DOM elements: chat interface, message area, recording controls
+ * - Communicates with FastAPI backend via WebSocket and REST endpoints
+ * 
+ * Author: Thomas Betz
+ * License: MIT
  */
-document.addEventListener("DOMContentLoaded", () => {
+(function() {
+  'use strict';
+
   // Configuration
   const WS_URL = `wss://${window.location.host}/ws`;
-  const MAX_RECORD_TIME = 15;
+  const MAX_RECORD_TIME = 120; // Maximum recording duration in seconds (2 minutes)
+  const MAX_AUDIO_SIZE = 4 * 1024 * 1024; // 4 MB - sufficient for 2-minute WebM/Opus recordings
 
   // Application state
   let ws;
@@ -13,7 +42,6 @@ document.addEventListener("DOMContentLoaded", () => {
   let oldestId = null;
   let loadingOlder = false;
   let intentionalClose = false;
-  let validatedInviteCode = null;
   let isAdmin = false;
   let activeChatId = null;
   let chats = {};
@@ -23,137 +51,10 @@ document.addEventListener("DOMContentLoaded", () => {
   // DOM elements
   const chatModal = document.getElementById("chatModal");
   const loginModal = document.getElementById("loginModal");
-  const landingView = document.getElementById("landingView");
   const currentUsername = document.getElementById("currentUsername");
-  const loginForm = document.getElementById("loginForm");
-  const loginError = document.getElementById("loginError");
-  const loginOverlay = document.getElementById("loginModal");
-  const loginBox = document.querySelector(".modal-content");
-  const closeBtn = document.getElementById("closeLoginModal");
-  const inviteForm = document.getElementById("inviteForm");
-  const inviteInput = document.getElementById("inviteCode");
-  const inviteError = document.getElementById("inviteError");
-  const registerSection = document.getElementById("registerSection");
-  const regUsernameInput = document.getElementById("registerUsername");
-  const regPasswordInput = document.getElementById("registerPassword");
-  const registerBtn = document.getElementById("registerBtn");
-  const registerError = document.getElementById("registerError");
 
-  // Close on clicking outside the modal box
-  loginOverlay.addEventListener("click", (e) => {
-    if (!loginBox.contains(e.target)) {
-      loginOverlay.style.display = "none";
-    }
-  });
-
-  // Close on clicking the X
-  closeBtn.addEventListener("click", () => {
-    loginOverlay.style.display = "none";
-  });
-
-  const micFab = document.getElementById("micFab");
-  if (micFab) {
-    let recorder;
-    let chunks = [];
-    let isRecording = false;
-    let countdown = 15;
-    let countdownInterval = null;
-    let autoStopTimeout = null;
-
-    micFab.addEventListener("click", async () => {
-      if (isRecording) {
-        stopRecording();
-        return;
-      }
-      startRecording();
-    });
-
-    const icon = micFab.querySelector(".mic-icon");
-
-    function showCountdown() {
-      const span = document.createElement("span");
-      span.className = "countdown";
-      span.textContent = MAX_RECORD_TIME;
-      micFab.appendChild(span);
-
-      let remaining = MAX_RECORD_TIME;
-      countdownInterval = setInterval(() => {
-        remaining--;
-        span.textContent = remaining;
-        if (remaining <= 0) stopRecording();
-      }, 1000);
-    }
-
-    function removeCountdown() {
-      const span = micFab.querySelector(".countdown");
-      if (span) span.remove();
-      clearInterval(countdownInterval);
-    }
-
-    async function startRecording() {
-      // reset timers
-      clearInterval(countdownInterval);
-      clearTimeout(autoStopTimeout);
-      icon.style.display = "none"; // hide mic if you plan to show digits
-      showCountdown();
-
-      // visual feedback
-      micFab.classList.add("recording");
-
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      recorder = new MediaRecorder(stream);
-      chunks = [];
-      isRecording = true;
-
-      recorder.ondataavailable = (e) => chunks.push(e.data);
-      recorder.onstop = onRecordingStop;
-      recorder.start();
-
-      // auto-stop safety
-      autoStopTimeout = setTimeout(stopRecording, MAX_RECORD_TIME * 1000);
-    }
-
-    function stopRecording() {
-      if (!isRecording) return;
-      isRecording = false;
-      clearInterval(countdownInterval);
-      clearTimeout(autoStopTimeout);
-      removeCountdown();
-      icon.style.display = "block"; // restore SVG
-      micFab.classList.remove("recording");
-
-      if (recorder?.state === "recording") {
-        recorder.stop();
-      }
-      if (recorder?.stream) {
-        recorder.stream.getTracks().forEach((t) => t.stop());
-      }
-    }
-
-    async function onRecordingStop() {
-      const blob = new Blob(chunks, { type: "audio/webm" });
-
-      try {
-        // Admin sends chat_id, regular users don't
-        const body = isAdmin && activeChatId 
-          ? JSON.stringify({ chat_id: activeChatId })
-          : undefined;
-        const r = await fetch("/api/get-presigned-url", {
-          method: "POST",
-          headers: body ? { "Content-Type": "application/json" } : {},
-          body: body,
-        });
-        const { url, key } = await r.json();
-        await fetch(url, {
-          method: "PUT",
-          headers: { "Content-Type": "audio/webm" },
-          body: blob,
-        });
-      } catch (err) {
-        // Silently fail - user can retry
-      }
-    }
-  }
+  // Initialize only if on chat.html
+  if (!chatModal) return;
 
   /**
    * Initialize WebSocket connection for real-time messaging.
@@ -243,7 +144,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Server determines admin status - client doesn't need to know admin username
       isAdmin = data.isAdmin === true;
-      currentUsername.textContent = `👤 ${data.username}`;
+      if (currentUsername) {
+        currentUsername.textContent = `👤 ${data.username}`;
+      }
 
       // Show chat selector button only for admin
       const selectChatBtn = document.getElementById("selectChatBtn");
@@ -255,9 +158,8 @@ document.addEventListener("DOMContentLoaded", () => {
         selectChatBtn.style.display = "none";
       }
 
-      loginModal.style.display = "none";
-      chatModal.style.display = "flex";
-      landingView.style.display = "none";
+      if (loginModal) loginModal.style.display = "none";
+      if (chatModal) chatModal.style.display = "flex";
       initWebSocket(data.token);
 
       if (isAdmin) {
@@ -266,37 +168,9 @@ document.addEventListener("DOMContentLoaded", () => {
         await loadUserInitialHistory();
       }
     } else {
-      loginModal.style.display = "flex";
-      landingView.style.display = "block";
+      if (loginModal) loginModal.style.display = "flex";
     }
   }
-
-  loginForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const username = document.getElementById("username").value;
-    const password = document.getElementById("password").value;
-
-    const formData = new FormData();
-    formData.append("username", username);
-    formData.append("password", password);
-
-    const res = await fetch("/api/login", { method: "POST", body: formData });
-
-    let data;
-    try {
-      data = await res.json();
-    } catch (e) {
-      alert("Login failed: server returned invalid JSON.");
-      return;
-    }
-
-    if (!res.ok) {
-      alert(data.detail || "Login failed");
-      return;
-    }
-
-    await checkAuth();
-  });
 
   /**
    * Handle user logout.
@@ -305,12 +179,185 @@ document.addEventListener("DOMContentLoaded", () => {
     intentionalClose = true;
     await fetch("/api/logout", { method: "POST" });
     if (ws) ws.close();
-    chatModal.style.display = "none";
-    landingView.style.display = "block";
-    document.getElementById("transcriptionBox").innerHTML = "";
+    if (chatModal) chatModal.style.display = "none";
+    if (loginModal) loginModal.style.display = "flex";
+    const box = document.getElementById("transcriptionBox");
+    if (box) box.innerHTML = "";
   }
 
-  document.getElementById("logoutBtn").addEventListener("click", handleLogout);
+  const logoutBtn = document.getElementById("logoutBtn");
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", handleLogout);
+  }
+
+  // ========== RECORDING FUNCTIONALITY ==========
+
+  const micFab = document.getElementById("micFab");
+  if (micFab) {
+    let recorder;
+    let chunks = [];
+    let isRecording = false;
+    let countdownInterval = null;
+    let autoStopTimeout = null;
+
+    micFab.addEventListener("click", async () => {
+      if (isRecording) {
+        stopRecording();
+        return;
+      }
+      startRecording();
+    });
+
+    const icon = micFab.querySelector(".mic-icon");
+
+    function showCountdown() {
+      const span = document.createElement("span");
+      span.className = "countdown";
+      // Format time as M:SS for better readability (e.g., "2:00" for 120 seconds)
+      const formatTime = (seconds) => {
+        const mins = Math.floor(seconds / 60);
+        const secs = seconds % 60;
+        return `${mins}:${secs.toString().padStart(2, '0')}`;
+      };
+      span.textContent = formatTime(MAX_RECORD_TIME);
+      micFab.appendChild(span);
+
+      let remaining = MAX_RECORD_TIME;
+      countdownInterval = setInterval(() => {
+        remaining--;
+        span.textContent = formatTime(remaining);
+        if (remaining <= 0) stopRecording();
+      }, 1000);
+    }
+
+    function removeCountdown() {
+      const span = micFab.querySelector(".countdown");
+      if (span) span.remove();
+      clearInterval(countdownInterval);
+    }
+
+    async function startRecording() {
+      // reset timers
+      clearInterval(countdownInterval);
+      clearTimeout(autoStopTimeout);
+      if (icon) icon.style.display = "none";
+      showCountdown();
+
+      // visual feedback
+      micFab.classList.add("recording");
+
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recorder = new MediaRecorder(stream);
+      chunks = [];
+      isRecording = true;
+
+      recorder.ondataavailable = (e) => chunks.push(e.data);
+      recorder.onstop = onRecordingStop;
+      recorder.start();
+
+      // auto-stop safety
+      autoStopTimeout = setTimeout(stopRecording, MAX_RECORD_TIME * 1000);
+    }
+
+    function stopRecording() {
+      if (!isRecording) return;
+      isRecording = false;
+      clearInterval(countdownInterval);
+      clearTimeout(autoStopTimeout);
+      removeCountdown();
+      if (icon) icon.style.display = "block";
+      micFab.classList.remove("recording");
+
+      if (recorder?.state === "recording") {
+        recorder.stop();
+      }
+      if (recorder?.stream) {
+        recorder.stream.getTracks().forEach((t) => t.stop());
+      }
+    }
+
+    async function onRecordingStop() {
+      const blob = new Blob(chunks, { type: "audio/webm" });
+
+      // Client-side file size check
+      if (blob.size > MAX_AUDIO_SIZE) {
+        alert(`Audio file too large. Maximum size: ${(MAX_AUDIO_SIZE / (1024 * 1024)).toFixed(1)} MB`);
+        return;
+      }
+
+      try {
+        // Send audio directly to /api/stt endpoint
+        const formData = new FormData();
+        formData.append("audio", blob, "recording.webm");
+        
+        // Include chat_id in form data
+        const chatId = isAdmin ? activeChatId : userChatId;
+        if (chatId) {
+          formData.append("chat_id", chatId);
+        }
+        
+        const r = await fetch("/api/stt", {
+          method: "POST",
+          body: formData,
+        });
+        
+        if (!r.ok) {
+          const errorData = await r.json().catch(() => ({}));
+          alert(errorData.detail || "STT upload failed. Please try again.");
+        }
+        // Transcription will arrive via WebSocket, same as before
+      } catch (err) {
+        alert("STT upload error. Please try again.");
+        console.error("STT upload error:", err);
+      }
+    }
+  }
+
+  // ========== MESSAGE SENDING ==========
+
+  /**
+   * Send a text message to the current chat.
+   */
+  async function sendUserText() {
+    const ta = document.getElementById("userText");
+    if (!ta) return;
+
+    const text = ta.value.trim();
+    if (!text) return;
+
+    const chatId = isAdmin ? activeChatId : userChatId;
+    if (!chatId) return;
+
+    const res = await fetch("/api/send-message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+    if (!res.ok) {
+      return;
+    }
+
+    ta.value = "";
+    ta.focus();
+  }
+
+  const sendFab = document.getElementById("sendFab");
+  if (sendFab) sendFab.addEventListener("click", sendUserText);
+
+  const sendBtn = document.getElementById("userSend");
+  if (sendBtn) sendBtn.addEventListener("click", sendUserText);
+
+  const ta = document.getElementById("userText");
+  if (ta) {
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendUserText();
+      }
+    });
+  }
+
+  // ========== USER CHAT FUNCTIONS ==========
 
   /**
    * Load initial chat history for regular users.
@@ -337,6 +384,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const msgs = await r2.json();
 
       const box = document.getElementById("transcriptionBox");
+      if (!box) return;
+      
       box.innerHTML = "";
       for (const m of msgs) {
         const div = document.createElement("div");
@@ -390,6 +439,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!Array.isArray(msgs) || msgs.length === 0) return;
 
       const box = document.getElementById("transcriptionBox");
+      if (!box) return;
+      
       const prevBottom = box.scrollHeight - box.scrollTop;
 
       // Prepend older messages (iterate backwards to preserve order)
@@ -409,156 +460,6 @@ document.addEventListener("DOMContentLoaded", () => {
       loadingOlder = false;
     }
   }
-
-  /**
-   * Update register button state based on form validation.
-   */
-  function updateRegisterButtonState() {
-    const ok =
-      !!validatedInviteCode &&
-      regUsernameInput.value.trim().length > 0 &&
-      regPasswordInput.value.length > 0;
-    registerBtn.disabled = !ok;
-  }
-
-  /**
-   * Validate invite code and reveal registration form.
-   */
-  inviteForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    inviteError.textContent = "";
-    registerError.textContent = "";
-
-    const code = inviteInput.value.trim();
-    if (!code) return;
-
-    try {
-      const res = await fetch(
-        `/api/validate-invite?code=${encodeURIComponent(code)}`
-      );
-      const msg = await res.json().catch(() => ({}));
-
-      if (res.ok) {
-        validatedInviteCode = code;
-        inviteError.style.color = "green";
-        inviteError.textContent = "Invite valid! You can now register.";
-        registerSection.style.display = "block";
-        inviteInput.readOnly = true;
-        updateRegisterButtonState();
-      } else {
-        inviteError.style.color = "red";
-        inviteError.textContent = msg.detail || "Invalid code, try again.";
-        validatedInviteCode = null;
-        registerSection.style.display = "none";
-        updateRegisterButtonState();
-      }
-    } catch (err) {
-      inviteError.style.color = "red";
-      inviteError.textContent = "Network error validating invite.";
-    }
-  });
-
-  regUsernameInput.addEventListener("input", updateRegisterButtonState);
-  regPasswordInput.addEventListener("input", updateRegisterButtonState);
-
-  /**
-   * Submit registration form.
-   */
-  registerBtn.addEventListener("click", async () => {
-    registerError.textContent = "";
-
-    const username = regUsernameInput.value.trim();
-    const password = regPasswordInput.value;
-    if (!validatedInviteCode || !username || !password) return;
-
-    registerBtn.disabled = true;
-
-    try {
-      const fd = new FormData();
-      fd.append("username", username);
-      fd.append("password", password);
-      fd.append("invite_code", validatedInviteCode);
-
-      const res = await fetch("/api/register", { method: "POST", body: fd });
-      const data = await res.json().catch(() => ({}));
-
-      if (!res.ok) {
-        registerError.textContent = data.detail || "Registration failed.";
-        registerBtn.disabled = false;
-        return;
-      }
-
-      // Auto-login after successful registration
-      try {
-        const loginFd = new FormData();
-        loginFd.append("username", username);
-        loginFd.append("password", password);
-        const loginRes = await fetch("/api/login", {
-          method: "POST",
-          body: loginFd,
-        });
-        const loginData = await loginRes.json().catch(() => ({}));
-        if (loginRes.ok && loginData.redirect) {
-          window.location.href = loginData.redirect;
-          return;
-        }
-        registerError.textContent = "Registered! Please log in.";
-      } catch {
-        registerError.textContent = "Registered! Please log in.";
-      } finally {
-        registerBtn.disabled = false;
-      }
-    } catch (err) {
-      registerError.textContent = "Network error during registration.";
-      registerBtn.disabled = false;
-    }
-  });
-
-  /**
-   * Send a text message to the current chat.
-   */
-  async function sendUserText() {
-    const ta = document.getElementById("userText");
-    if (!ta) return;
-
-    const text = ta.value.trim();
-    if (!text) return;
-
-    const chatId = isAdmin ? activeChatId : userChatId;
-    if (!chatId) return;
-
-    const res = await fetch("/api/send-message", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text }),
-    });
-    if (!res.ok) {
-      return;
-    }
-
-    ta.value = "";
-    ta.focus();
-  }
-
-  const sendFab = document.getElementById("sendFab");
-  if (sendFab) sendFab.addEventListener("click", sendUserText);
-
-  const sendBtn = document.getElementById("userSend");
-  if (sendBtn) sendBtn.addEventListener("click", sendUserText);
-
-  const ta = document.getElementById("userText");
-  if (ta) {
-    ta.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        sendUserText();
-      }
-    });
-  }
-
-  document.getElementById("openLogin").addEventListener("click", async () => {
-    await checkAuth();
-  });
 
   // ========== ADMIN FUNCTIONS ==========
   // Note: Client-side checks are defense-in-depth only.
@@ -653,9 +554,11 @@ document.addEventListener("DOMContentLoaded", () => {
       searchInput.addEventListener("input", (e) => {
         const query = e.target.value.toLowerCase();
         Array.from(list.children).forEach((li) => {
-          const name = li.querySelector(".chat-selector-name").textContent.toLowerCase();
-          const matches = name.includes(query);
-          li.style.display = matches ? "flex" : "none";
+          const name = li.querySelector(".chat-selector-name");
+          if (name) {
+            const matches = name.textContent.toLowerCase().includes(query);
+            li.style.display = matches ? "flex" : "none";
+          }
         });
       });
     }
@@ -890,4 +793,8 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
-});
+
+  // Initialize on page load
+  checkAuth();
+})();
+

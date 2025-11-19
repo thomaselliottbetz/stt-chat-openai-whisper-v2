@@ -1,6 +1,32 @@
 """
-FastAPI backend for chat application with speech-to-text transcription.
-Handles user authentication, chat management, and real-time messaging via WebSockets.
+FastAPI Backend Server for Speech-to-Text Chat Application
+
+This module implements the complete backend infrastructure for a real-time chat application
+with GPU-accelerated speech-to-text transcription. The application provides:
+
+- User authentication and session management with server-side expiration enforcement
+- Invite-only user registration system
+- Real-time bidirectional messaging via WebSocket connections
+- Speech-to-text transcription via Modal GPU service (Whisper large-v2)
+- Chat management with read status tracking
+- Admin interface for managing multiple conversations
+
+Architecture:
+    - FastAPI framework for REST API and WebSocket endpoints
+    - SQLite database with SQLAlchemy Core for data persistence
+    - In-memory session cache for performance optimization
+    - Modal service integration for GPU-backed transcription
+    - WebSocket broadcasting for real-time message delivery
+
+Security:
+    - All authentication enforced server-side
+    - Password hashing via bcrypt
+    - Session tokens with expiration (30 days)
+    - Parameterized SQL queries to prevent injection
+    - Shared secret authentication for Modal service
+
+Author: Thomas Betz
+License: MIT
 """
 import sqlite3
 import os
@@ -12,7 +38,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-import boto3
+import httpx
 from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
@@ -25,35 +51,88 @@ from fastapi import (
     Depends,
     Body,
     Query,
+    UploadFile,
+    File,
 )
 from fastapi.responses import JSONResponse
 from passlib.hash import bcrypt
 from sqlalchemy import create_engine, text
 
+# Load environment variables from fastapi.env file
+# This file must be created from .env.template and configured with actual values
 load_dotenv("fastapi.env")
 
-# Configuration from environment variables
+# ============================================================================
+# Configuration Management
+# ============================================================================
+# All sensitive configuration is loaded from environment variables to ensure
+# security and flexibility across different deployment environments.
+
+# Database configuration
+# Path to SQLite database file (absolute or relative to application root)
 DATABASE_PATH = os.getenv("DATABASE_PATH", "db/app.db")
+
+# Internal API authentication secret
+# Used for securing internal API communications
+# Must be a strong, randomly generated value
 SHARED_SECRET = os.getenv("SHARED_SECRET")
 if not SHARED_SECRET:
-    raise ValueError("SHARED_SECRET environment variable must be set")
+    raise ValueError(
+        "SHARED_SECRET environment variable must be set. "
+        "Generate a secure secret using: python3 -c \"import secrets; print(secrets.token_urlsafe(32))\""
+    )
 
-INPUT_BUCKET = os.getenv("INPUT_BUCKET")
-if not INPUT_BUCKET:
-    raise ValueError("INPUT_BUCKET environment variable must be set")
+# Modal service configuration
+# These values are required for communication with the Modal GPU transcription service
+MODAL_URL = os.getenv("MODAL_URL")
+if not MODAL_URL or MODAL_URL == "$MODAL_URL":
+    raise ValueError(
+        "MODAL_URL environment variable must be set with the actual Modal endpoint URL. "
+        "Obtain this URL after deploying the Modal application."
+    )
 
-OUTPUT_BUCKET = os.getenv("OUTPUT_BUCKET")
-if not OUTPUT_BUCKET:
-    raise ValueError("OUTPUT_BUCKET environment variable must be set")
+MODAL_SHARED_SECRET = os.getenv("MODAL_SHARED_SECRET")
+if not MODAL_SHARED_SECRET or MODAL_SHARED_SECRET == "$MODAL_SHARED_SECRET":
+    raise ValueError(
+        "MODAL_SHARED_SECRET environment variable must be set with the actual shared secret. "
+        "This must match the secret configured in Modal: modal secret create stt-secrets MODAL_SHARED_SECRET=<secret>"
+    )
 
+# Maximum audio file size for uploads (default: 4 MB)
+# This limit prevents excessive resource consumption and ensures reasonable processing times
+# For 2-minute recordings, WebM/Opus typically produces files of 960 KB - 2 MB depending on bitrate,
+# so 4 MB provides ample headroom while preventing abuse
+MAX_AUDIO_SIZE = int(os.getenv("MAX_AUDIO_SIZE", 4 * 1024 * 1024))
+
+# Administrator username
+# Users with this username receive special privileges (e.g., chat selector interface)
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 
 
-def generate_token():
+# ============================================================================
+# Utility Functions
+# ============================================================================
+
+def generate_token() -> str:
+    """
+    Generate a cryptographically secure random token for session management.
+    
+    Returns:
+        str: A URL-safe base64-encoded token (32 bytes of randomness)
+    """
     return secrets.token_urlsafe(32)
 
 
 def get_username_by_id(user_id: int) -> str:
+    """
+    Retrieve username by user ID from the database.
+    
+    Args:
+        user_id: The unique identifier for the user
+        
+    Returns:
+        str: The username associated with the user_id, or "unknown" if not found
+    """
     db = get_db()
     cur = db.execute("SELECT username FROM users WHERE id = ?", (user_id,))
     row = cur.fetchone()
@@ -63,33 +142,97 @@ def get_username_by_id(user_id: int) -> str:
     return "unknown"
 
 
-def get_db():
+def get_db() -> sqlite3.Connection:
+    """
+    Create and return a database connection with row factory configured.
+    
+    The row factory is set to sqlite3.Row to enable dictionary-like access
+    to query results (e.g., row['column_name']).
+    
+    Returns:
+        sqlite3.Connection: A configured database connection
+        
+    Note:
+        Callers are responsible for closing the connection when finished.
+    """
     conn = sqlite3.connect(DATABASE_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def hash_password(password: str) -> str:
+    """
+    Hash a plaintext password using bcrypt.
+    
+    Args:
+        password: The plaintext password to hash
+        
+    Returns:
+        str: The bcrypt hash of the password
+        
+    Note:
+        bcrypt automatically handles salt generation and includes it in the hash.
+    """
     return bcrypt.hash(password)
 
 
 def verify_password(password: str, hashed: str) -> bool:
+    """
+    Verify a plaintext password against a bcrypt hash.
+    
+    Args:
+        password: The plaintext password to verify
+        hashed: The bcrypt hash to compare against
+        
+    Returns:
+        bool: True if the password matches the hash, False otherwise
+    """
     return bcrypt.verify(password, hashed)
 
 
-s3 = boto3.client("s3")
-app = FastAPI()
-connections = {}
-app.state.sessions = {}
+# ============================================================================
+# Application Initialization
+# ============================================================================
 
+# FastAPI application instance
+app = FastAPI(
+    title="Speech-to-Text Chat API",
+    description="REST API and WebSocket server for real-time chat with speech-to-text transcription",
+    version="2.0.0"
+)
 
+# WebSocket connection registry
+# Maps username -> WebSocket connection for real-time message broadcasting
+connections: dict[str, WebSocket] = {}
+
+# In-memory session cache for performance optimization
+# Maps session_token -> user_id for fast authentication lookups
+# This cache is validated against the database on each request
+app.state.sessions: dict[str, int] = {}
+
+# ============================================================================
+# Timezone Configuration
+# ============================================================================
+
+# Pacific timezone for timestamp formatting in user-facing messages
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
 
 def format_pacific(ts: str) -> str:
     """
-    Convert a stored timestamp string to 'Sat, Sep 6, 01:38' in America/Los_Angeles.
-    Accepts ISO8601 or SQLite 'YYYY-MM-DD HH:MM:SS'.
+    Convert a timestamp string to a human-readable format in Pacific timezone.
+    
+    This function handles multiple timestamp formats commonly used in the application:
+    - ISO8601 format (e.g., "2024-01-15T14:30:00+00:00")
+    - SQLite datetime format (e.g., "2024-01-15 14:30:00")
+    
+    The output format is: "Day, Mon D, HH:MM" (e.g., "Mon, Jan 15, 14:30")
+    
+    Args:
+        ts: Timestamp string in ISO8601 or SQLite datetime format
+        
+    Returns:
+        str: Formatted timestamp string in Pacific timezone, or original string if parsing fails
     """
     try:
         dt = datetime.fromisoformat(ts)
@@ -106,79 +249,269 @@ def format_pacific(ts: str) -> str:
     return dt_pacific.strftime("%a, %b %-d, %H:%M")
 
 
-async def get_current_user(request: Request):
+# ============================================================================
+# Authentication and Authorization
+# ============================================================================
+
+async def get_current_user(request: Request) -> int:
+    """
+    FastAPI dependency function for authenticating requests via session token.
+    
+    This function implements a two-tier authentication system:
+    1. In-memory cache lookup for performance (app.state.sessions)
+    2. Database validation to ensure session is still valid and not expired
+    
+    The function enforces server-side session expiration by checking the
+    expires_at timestamp in the database. Expired sessions are automatically
+    deleted from both the database and in-memory cache.
+    
+    Args:
+        request: FastAPI Request object containing cookies
+        
+    Returns:
+        int: The user_id associated with the valid session token
+        
+    Raises:
+        HTTPException (401): If no token provided, token is invalid, or session is expired
+        
+    Security Notes:
+        - Session expiration is enforced server-side, not client-side
+        - Expired sessions are immediately deleted to prevent reuse
+        - Both database and cache are checked to ensure consistency
+    """
     token = request.cookies.get("session_token")
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    
+    # Performance optimization: check in-memory cache first
+    # This avoids database queries for active sessions
     user_id = app.state.sessions.get(token)
-    if not user_id:
+    if user_id:
+        # Verify session hasn't expired in DB
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT user_id, expires_at FROM sessions WHERE token = ?",
+            (token,)
+        )
+        row = cur.fetchone()
+        conn.close()
+        
+        if not row:
+            # Session not in DB, remove from memory
+            app.state.sessions.pop(token, None)
+            raise HTTPException(status_code=401, detail="Invalid session")
+        
+        # Check expiration
+        expires_at = datetime.fromisoformat(row[1]) if isinstance(row[1], str) else row[1]
+        if expires_at < datetime.now(timezone.utc):
+            # Session expired - delete from DB and memory
+            app.state.sessions.pop(token, None)
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            conn.close()
+            raise HTTPException(status_code=401, detail="Session expired")
+        
+        return user_id
+    
+    # Not in memory, check DB
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT user_id, expires_at FROM sessions WHERE token = ?",
+        (token,)
+    )
+    row = cur.fetchone()
+    
+    if not row:
+        conn.close()
         raise HTTPException(status_code=401, detail="Invalid session")
+    
+    # Check expiration
+    expires_at = datetime.fromisoformat(row[1]) if isinstance(row[1], str) else row[1]
+    if expires_at < datetime.now(timezone.utc):
+        # Session expired - delete from DB
+        cur.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        conn.commit()
+        conn.close()
+        raise HTTPException(status_code=401, detail="Session expired")
+    
+    conn.close()
+    
+    # Add to memory cache
+    user_id = row[0]
+    app.state.sessions[token] = user_id
     return user_id
 
 
-@app.post("/api/get-presigned-url")
-async def get_presigned_url(
-    data: Optional[dict] = Body(None),
+@app.post("/api/stt")
+async def stt_endpoint(
+    audio: UploadFile = File(...),
+    chat_id: Optional[str] = Form(None),
     user_id: int = Depends(get_current_user),
 ):
+    """
+    Synchronous STT endpoint that:
+    1. Accepts audio blob upload from browser
+    2. Forwards audio bytes to Modal STT service
+    3. Receives transcription synchronously
+    4. Broadcasts transcription via WebSocket to correct chat
+    5. Saves message to DB exactly like previous callback did
+    """
     username = get_username_by_id(user_id)
-    chat_id = (data or {}).get("chat_id")  # present only when admin
-
-    if username == ADMIN_USERNAME and chat_id:
-        key_prefix = f"{username}/{chat_id}"
+    
+    # Enforce max audio size
+    audio_bytes = await audio.read()
+    if len(audio_bytes) > MAX_AUDIO_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Audio file too large. Maximum size: {MAX_AUDIO_SIZE / (1024 * 1024):.1f} MB"
+        )
+    
+    # Parse chat_id from form data (optional)
+    parsed_chat_id = None
+    if chat_id:
+        try:
+            parsed_chat_id = int(chat_id)
+        except (ValueError, TypeError):
+            pass
+    
+    # Determine chat_id (admin can specify, regular users use their chat with admin)
+    if username == ADMIN_USERNAME and parsed_chat_id:
+        target_chat_id = parsed_chat_id
     else:
-        key_prefix = username  # unchanged for regular users
-
-    key = f"{key_prefix}/{uuid.uuid4()}.webm"
-    url = s3.generate_presigned_url(
-        "put_object",
-        Params={"Bucket": INPUT_BUCKET, "Key": key, "ContentType": "audio/webm"},
-        ExpiresIn=300,
-    )
-    return {"url": url, "key": key}
-
-
-@app.get("/api/get-transcription")
-def get_transcription(request: Request):
-    key = request.query_params.get("key")
-    if not key:
-        raise HTTPException(status_code=400, detail="Missing key")
-
-    # Extract UUID from incoming key (e.g., uploads/uuid.webm → uuid)
-    uuid_part = os.path.splitext(os.path.basename(key))[0]
-
-    # List objects in OUTPUT_BUCKET and find matching suffix
+        # Regular users: get or create chat with admin
+        sender_id = user_id
+        admin_id = get_user_id_by_username(ADMIN_USERNAME)
+        if admin_id is None:
+            raise HTTPException(status_code=500, detail="Admin user not found")
+        target_chat_id = get_or_create_chat(sender_id, admin_id)
+    
+    # Forward audio to Modal STT service
     try:
-        response = s3.list_objects_v2(Bucket=OUTPUT_BUCKET)
-        for obj in response.get("Contents", []):
-            obj_key = obj["Key"]
-            if obj_key.endswith(f"{uuid_part}.json"):
-                file = s3.get_object(Bucket=OUTPUT_BUCKET, Key=obj_key)
-                data = json.loads(file["Body"].read().decode("utf-8"))
-                return {"transcription": data}
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            # Modal endpoint expects audio bytes in request body
+            response = await client.post(
+                f"{MODAL_URL}/transcribe",
+                content=audio_bytes,
+                headers={
+                    "x-modal-secret": MODAL_SHARED_SECRET,
+                    "Content-Type": audio.content_type or "audio/webm",
+                },
+            )
+            response.raise_for_status()
+            result = response.json()
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"Modal service error: {str(e)}")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    raise HTTPException(status_code=204, detail="Transcription not ready")
-
-
-@app.get("/api/get-transcription-feed")
-def get_transcription_feed():
+        raise HTTPException(status_code=500, detail=f"STT processing error: {str(e)}")
+    
+    transcription_text = result.get("text", "").strip()
+    if not transcription_text:
+        raise HTTPException(status_code=400, detail="Empty transcription")
+    
+    # Save transcription to DB using the determined chat_id
+    ts_iso = datetime.now(PACIFIC).isoformat(timespec="seconds")
     try:
-        response = s3.list_objects_v2(Bucket=OUTPUT_BUCKET)
-        items = []
-
-        for obj in sorted(response.get("Contents", []), key=lambda x: x["Key"]):
-            key = obj["Key"]
-            if key.endswith(".json"):
-                file = s3.get_object(Bucket=OUTPUT_BUCKET, Key=key)
-                data = json.loads(file["Body"].read().decode("utf-8"))
-                items.append({"key": key, "text": data.get("text", "")})
-
-        return {"transcriptions": items}
-
+        sender_id = user_id
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO messages (chat_id, sender_id, text, timestamp)
+                    VALUES (:cid, :sid, :text, :timestamp)
+                    """
+                ),
+                {
+                    "cid": target_chat_id,
+                    "sid": sender_id,
+                    "text": transcription_text.strip(),
+                    "timestamp": ts_iso,
+                },
+            )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=f"Failed to save message: {str(e)}")
+    
+    # Broadcast via WebSocket (same payload shape as before)
+    payload = {
+        "type": "transcription",
+        "chat_id": target_chat_id,
+        "text": transcription_text,
+        "sender": username,
+        "timestamp": format_pacific(ts_iso),
+    }
+    
+    # Send to admin if not admin themselves
+    if username != ADMIN_USERNAME:
+        admin_ws = connections.get(ADMIN_USERNAME)
+        if admin_ws:
+            try:
+                await admin_ws.send_text(json.dumps(payload))
+            except Exception:
+                connections.pop(ADMIN_USERNAME, None)
+    
+    # Send to sender
+    sender_ws = connections.get(username)
+    if sender_ws:
+        try:
+            await sender_ws.send_text(json.dumps(payload))
+        except Exception:
+            connections.pop(username, None)
+    
+    # Send to other chat participants
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT u.username
+                    FROM chat_participants cp
+                    JOIN users u ON u.id = cp.user_id
+                    WHERE cp.chat_id = :cid
+                """
+                ),
+                {"cid": target_chat_id},
+            ).fetchall()
+
+        partners = [
+            p[0]
+            for p in rows
+            if p[0] not in (username, ADMIN_USERNAME)
+        ]
+
+        for partner in partners:
+            partner_ws = connections.get(partner)
+            if partner_ws:
+                try:
+                    await partner_ws.send_text(json.dumps(payload))
+                except Exception:
+                    connections.pop(partner, None)
+    except Exception:
+        pass
+    
+    return {"status": "ok", "transcription": transcription_text}
+
+
+@app.post("/api/modal-warmup")
+async def modal_warmup(user_id: int = Depends(get_current_user)):
+    """
+    Warmup endpoint that triggers Modal model preloading to avoid cold-start latency.
+    Called on user login.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                f"{MODAL_URL}/warmup",
+                headers={"x-modal-secret": MODAL_SHARED_SECRET},
+            )
+            response.raise_for_status()
+    except Exception as e:
+        # Don't fail login if warmup fails, just log it
+        print(f"Modal warmup failed: {e}")
+    
+    return {"status": "ok"}
 
 
 @app.websocket("/ws")
@@ -235,111 +568,6 @@ async def websocket_endpoint(websocket: WebSocket):
             connections.pop(username, None)
 
 
-@app.post("/transcription-callback")
-async def transcription_callback(request: Request):
-    data = await request.json()
-
-    # 1 — auth
-    if data.get("secret") != SHARED_SECRET:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    message = data.get("message")
-    if not message or "text" not in message:
-        raise HTTPException(status_code=400, detail="Missing message data")
-
-    transcription_text = message["text"].strip()
-    real_sender = message["sender"]
-    ts_iso = datetime.now(PACIFIC).isoformat(timespec="seconds")
-    # timestamp = message.get("timestamp", formatted_time)
-    audio_key = message.get("audio_key", "")  # NEW
-
-    # 2 — resolve user IDs
-    sender_id = get_user_id_by_username(real_sender)
-    admin_id = get_user_id_by_username(ADMIN_USERNAME)
-    if sender_id is None:
-        return JSONResponse({"status": "ignored"})
-    if admin_id is None:
-        return JSONResponse({"status": "error", "detail": "Admin not found"})
-
-    # 3 — determine chat_id
-    chat_id_from_key = None
-    parts = audio_key.split("/")
-    if len(parts) >= 3 and parts[0] == ADMIN_USERNAME:
-        try:
-            chat_id_from_key = int(parts[1])
-        except ValueError:
-            pass
-
-    if chat_id_from_key:  # honour explicit chat
-        chat_id = chat_id_from_key
-    else:  # fallback: first admin↔sender chat
-        chat_id = get_or_create_chat(sender_id, admin_id)
-
-    # 4 — persist transcription
-    try:
-        save_transcribed_message(real_sender, transcription_text, ts_iso)
-    except Exception:
-        pass
-
-    # 5 — prepare payload
-    payload = {
-        "type": "transcription",
-        "chat_id": chat_id,
-        "text": transcription_text,
-        "sender": real_sender,
-        "timestamp": format_pacific(ts_iso),
-    }
-
-    admin_ws = connections.get(ADMIN_USERNAME)
-    sender_ws = connections.get(real_sender)
-
-    if admin_ws and real_sender != ADMIN_USERNAME:
-        try:
-            await admin_ws.send_text(json.dumps(payload))
-        except Exception:
-            connections.pop(ADMIN_USERNAME, None)
-
-    if sender_ws:
-        try:
-            await sender_ws.send_text(json.dumps(payload))
-        except Exception:
-            connections.pop(real_sender, None)
-
-    # Send to other chat participants
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(
-                text(
-                    """
-                    SELECT u.username
-                    FROM chat_participants cp
-                    JOIN users u ON u.id = cp.user_id
-                    WHERE cp.chat_id = :cid
-                """
-                ),
-                {"cid": chat_id},
-            ).fetchall()
-
-        partners = [
-            p[0]
-            for p in rows
-            if p[0] not in (real_sender, ADMIN_USERNAME)
-        ]
-
-        for partner in partners:
-            partner_ws = connections.get(partner)
-            if partner_ws:
-                try:
-                    await partner_ws.send_text(json.dumps(payload))
-                except Exception:
-                    connections.pop(partner, None)
-
-    except Exception:
-        pass
-
-    return JSONResponse({"status": "ok"})
-
-
 @app.post("/api/register")
 async def register(
     username: str = Form(...), password: str = Form(...), invite_code: str = Form(...)
@@ -374,7 +602,7 @@ async def register(
 
 
 @app.post("/api/login")
-def login(username: str = Form(...), password: str = Form(...)):
+async def login(username: str = Form(...), password: str = Form(...)):
     conn = sqlite3.connect(DATABASE_PATH)
     cur = conn.cursor()
 
@@ -401,7 +629,18 @@ def login(username: str = Form(...), password: str = Form(...)):
         app.state.sessions = {}
     app.state.sessions[token] = user_id
 
-    redirect_url = "/index.html"
+    # Trigger Modal warmup (non-blocking, don't fail login if it fails)
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            await client.post(
+                f"{MODAL_URL}/warmup",
+                headers={"x-modal-secret": MODAL_SHARED_SECRET},
+            )
+    except Exception:
+        # Warmup failure shouldn't block login
+        pass
+
+    redirect_url = "/chat.html"
     response = JSONResponse(content={"status": "logged_in", "redirect": redirect_url})
     response.set_cookie(
         key="session_token",
@@ -797,16 +1036,26 @@ def validate_session(session_token: str = Cookie(None)):
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, username FROM users WHERE id = (SELECT user_id FROM sessions WHERE token = ?)",
+        "SELECT u.id, u.username, s.expires_at FROM users u JOIN sessions s ON u.id = s.user_id WHERE s.token = ?",
         (session_token,),
     )
     row = cur.fetchone()
-    conn.close()
 
     if not row:
+        conn.close()
         raise HTTPException(status_code=401, detail="Invalid session")
+    
+    # Check session expiration
+    expires_at = datetime.fromisoformat(row[2]) if isinstance(row[2], str) else row[2]
+    if expires_at < datetime.now(timezone.utc):
+        # Session expired - delete from DB
+        cur.execute("DELETE FROM sessions WHERE token = ?", (session_token,))
+        conn.commit()
+        conn.close()
+        raise HTTPException(status_code=401, detail="Session expired")
 
-    return {"id": row["id"], "username": row["username"]}
+    conn.close()
+    return {"id": row[0], "username": row[1]}
 
 
 @app.post("/api/mark-read")

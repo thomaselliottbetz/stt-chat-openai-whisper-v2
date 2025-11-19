@@ -1,0 +1,5 @@
+# Modal Whisper Service Dependencies
+modal>=0.60.0
+openai-whisper==20231117
+ffmpeg-python>=0.2.0
+python-multipart>=0.0.6
